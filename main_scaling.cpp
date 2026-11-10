@@ -1,4 +1,5 @@
 #include "slic.h"
+#include "benchmark.h"
 #include <omp.h>
 #include <iostream>
 #include <iomanip>
@@ -9,6 +10,9 @@
 #include <algorithm>
 #include <vector>
 #include <string>
+#include <cmath>
+#include <numeric>
+
 
 std::vector<double> get_time_SLIC_sequential_separated(const cv::Mat& img, const int &K) {
     std::vector<double> times;
@@ -70,34 +74,19 @@ double get_time_SLIC_parallel(const cv::Mat& img, const int &K) {
     return std::chrono::duration<double, std::milli>(t1 - t0).count();
 }
 
-std::vector<double> average_times(
-        std::vector<double> (*separated)(const cv::Mat&, const int&),
-        double (*total)(const cv::Mat&, const int&),
-        const cv::Mat& img, int K, int RUNS) {
-
-    separated(img, K);
-    total(img, K);
-
-    std::vector<double> times(4, 0.0);
-    for (int r = 0; r < RUNS; r++) {
-        times[3] += total(img, K);
-        std::vector<double> app = separated(img, K);
-        for (int j = 0; j < 3; j++)
-            times[j] += app[j];
-    }
-    for (double& t : times)
-        t /= RUNS;
-    return times;
+std::string mean_std(const Stats& s) {
+    std::ostringstream os;
+    os << std::fixed << std::setprecision(2) << s.mean << " ± " << s.std;
+    return os.str();
 }
 
 int main() {
-    setenv("OMP_DISPLAY_ENV", "TRUE", 0);
     const std::string base = PROJECT_DIR;
     const std::string img_name = "22090";
     const std::string path = base + "/archive/images/train/" + img_name + ".jpg";
     const int K = 500;
     const int RUNS = 10;
-    const int MAX_THREADS = 256;
+    const int MAX_THREADS = 16;
 
     cv::Mat img = cv::imread(path);
     if (img.empty()) {
@@ -105,38 +94,66 @@ int main() {
         return 1;
     }
 
-    std::vector<double> seq = average_times(get_time_SLIC_sequential_separated,
-                                            get_time_SLIC_sequential, img, K, RUNS);
-
     const std::vector<std::string> names = { "bgr2lab", "find_clusters", "reassign_labels", "core total" };
-    const int w_name = 18, w_col = 14;
-    const std::string line(w_name + 3 * w_col, '-');
+
+    std::vector<std::vector<double>> seq_samples =
+            collect_samples(get_time_SLIC_sequential_separated, get_time_SLIC_sequential, img, K, RUNS);
+
+    std::vector<Stats> seq(4);
+    for (int j = 0; j < 4; j++)
+        seq[j] = compute_stats(seq_samples[j]);
+
+    std::filesystem::create_directories(base + "/output");
+    std::ofstream csv(base + "/output/scaling_" + img_name + "_K" + std::to_string(K) + ".csv");
+    csv << "version,threads,phase,mean_ms,std_ms,min_ms,max_ms,median_ms,speedup\n";
+
+    for (int j = 0; j < 4; j++)
+        csv << "seq,1," << names[j] << "," << seq[j].mean << "," << seq[j].std << ","
+            << seq[j].min << "," << seq[j].max << "," << seq[j].median << ",1\n";
+
+    const int w_name = 17, w_ms = 17, w_mm = 9, w_s = 10;
+    const std::string line(w_name + 2 * w_ms + 2 * w_mm + w_s, '-');
 
     for (int n_threads = 1; n_threads <= MAX_THREADS; n_threads *= 2) {
         omp_set_num_threads(n_threads);
 
-        std::vector<double> par = average_times(get_time_SLIC_parallel_separated,
-                                                get_time_SLIC_parallel, img, K, RUNS);
+        std::vector<std::vector<double>> par_samples =
+                collect_samples(get_time_SLIC_parallel_separated, get_time_SLIC_parallel, img, K, RUNS);
 
-        std::cout << "\n===== REPORT AFTER " << RUNS << " ITERATIONS USING "
-                  << n_threads << " THREADS =====\n";
+        std::vector<Stats> par(4);
+        for (int j = 0; j < 4; j++)
+            par[j] = compute_stats(par_samples[j]);
+
+        std::cout << "\n===== " << RUNS << " RUNS USING " << n_threads << " THREADS =====\n";
         std::cout << "Image: " << img_name << " (" << img.cols << " x " << img.rows
-                  << "),  K = " << K << "\n\n";
+                  << "),  K = " << K << ",  times in ms (mean ± std)\n\n";
 
         std::cout << std::left  << std::setw(w_name) << "function"
-                  << std::right << std::setw(w_col)  << "sequential"
-                  << std::setw(w_col) << "parallel"
-                  << std::setw(w_col) << "speed-up" << "\n";
+                  << std::right << std::setw(w_ms) << "sequential"
+                  << std::setw(w_ms) << "parallel"
+                  << std::setw(w_mm) << "par min"
+                  << std::setw(w_mm) << "par max"
+                  << std::setw(w_s)  << "speed-up" << "\n";
         std::cout << line << "\n";
 
         std::cout << std::fixed << std::setprecision(2);
-        for (size_t i = 0; i < names.size(); i++) {
-            if (i == names.size() - 1) std::cout << line << "\n";
-            std::cout << std::left  << std::setw(w_name) << names[i]
-                      << std::right << std::setw(w_col - 3) << seq[i] << " ms"
-                      << std::setw(w_col - 3) << par[i] << " ms"
-                      << std::setw(w_col - 1) << seq[i] / par[i] << "x" << "\n";
+        for (int j = 0; j < 4; j++) {
+            if (j == 3) std::cout << line << "\n";
+            double speedup = seq[j].mean / par[j].mean;
+
+            std::cout << std::left  << std::setw(w_name) << names[j]
+                      << std::right << std::setw(w_ms) << mean_std(seq[j])
+                      << std::setw(w_ms) << mean_std(par[j])
+                      << std::setw(w_mm) << par[j].min
+                      << std::setw(w_mm) << par[j].max
+                      << std::setw(w_s - 1) << speedup << "x" << "\n";
+
+            csv << "par," << n_threads << "," << names[j] << "," << par[j].mean << ","
+                << par[j].std << "," << par[j].min << "," << par[j].max << ","
+                << par[j].median << "," << speedup << "\n";
         }
     }
+
+    std::cout << "\nResults saved in " << base << "/output/\n";
     return 0;
 }
