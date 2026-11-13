@@ -9,13 +9,17 @@
 #include <vector>
 #include <string>
 #include <utility>
+#include <cmath>
+#include <climits>
+#include <utility>
 
 namespace fs = std::filesystem;
 
 const bool RUN_SCALING = false;
 const bool RUN_SCHEDULING = false;
 const bool RUN_SYNC = false;
-const bool RUN_VECTORIZATION = true;
+const bool RUN_VECTORIZATION = false;
+const bool RUN_DIV2K = true;
 
 int count_boundary_differences(const std::vector<int>& a, const std::vector<int>& b,
                                int width, int height) {
@@ -410,6 +414,92 @@ void run_vectorization(const std::vector<cv::Mat>& images, int K, int RUNS,
     std::cout << "\nVectorization results saved in " << csv_path << "\n\n";
 }
 
+std::vector<cv::Mat> load_png_images(const std::string& dir, size_t max_n) {
+    std::vector<fs::path> paths;
+    for (const auto& entry : fs::directory_iterator(dir))
+        if (entry.path().extension() == ".png")
+            paths.push_back(entry.path());
+    std::sort(paths.begin(), paths.end());
+    if (paths.size() > max_n) paths.resize(max_n);
+
+    std::vector<cv::Mat> images;
+    for (const fs::path& p : paths) {
+        cv::Mat img = cv::imread(p.string());
+        if (!img.empty()) images.push_back(img);
+    }
+    return images;
+}
+
+cv::Mat to_landscape(const cv::Mat& img) {
+    if (img.rows <= img.cols) return img;
+    cv::Mat r;
+    cv::rotate(img, r, cv::ROTATE_90_CLOCKWISE);
+    return r;
+}
+
+std::vector<cv::Mat> crop_to_common_size(const std::vector<cv::Mat>& images) {
+    std::vector<cv::Mat> land;
+    int min_w = INT_MAX, min_h = INT_MAX;
+    for (const cv::Mat& img : images) {
+        cv::Mat l = to_landscape(img);
+        min_w = std::min(min_w, l.cols);
+        min_h = std::min(min_h, l.rows);
+        land.push_back(l);
+    }
+
+    std::vector<cv::Mat> out;
+    for (const cv::Mat& l : land) {
+        int x = (l.cols - min_w) / 2, y = (l.rows - min_h) / 2;
+        out.push_back(l(cv::Rect(x, y, min_w, min_h)).clone());
+    }
+    return out;
+}
+
+std::vector<cv::Mat> downscale_images(const std::vector<cv::Mat>& images, double pixel_fraction) {
+    if (pixel_fraction >= 1.0) return images;
+    double side = std::sqrt(pixel_fraction);
+    std::vector<cv::Mat> out;
+    for (const cv::Mat& img : images) {
+        cv::Mat r;
+        cv::resize(img, r, cv::Size(), side, side, cv::INTER_AREA);
+        out.push_back(r);
+    }
+    return out;
+}
+
+void run_div2k(const std::string& base, int RUNS, int max_threads) {
+    const size_t N_IMAGES = 20;
+    const int S_TARGET = 18;
+
+    const std::vector<int> denominators = { 16, 8, 4, 2, 1 };
+
+    std::vector<cv::Mat> div2k = crop_to_common_size(
+            load_png_images(base + "/archive_div2k/DIV2K_valid_HR", N_IMAGES));
+    if (div2k.empty()) {
+        std::cerr << "No DIV2K images found in " << base << "/archive_div2k/DIV2K_valid_HR\n";
+        return;
+    }
+    std::cout << "DIV2K: " << div2k.size() << " images, cropped to "
+              << div2k[0].cols << " x " << div2k[0].rows << "\n";
+
+    for (int d : denominators) {
+        std::vector<cv::Mat> imgs = downscale_images(div2k, 1.0 / d);
+        int N = imgs[0].cols * imgs[0].rows;
+        int K_div = static_cast<int>(std::lround(static_cast<double>(N) / (S_TARGET * S_TARGET)));
+
+        std::cout << "\n########## DIV2K 1/" << d << ": " << imgs[0].cols << " x " << imgs[0].rows
+                  << " (" << std::fixed << std::setprecision(2) << N / 1.0e6 << " Mpx),  K = "
+                  << K_div << ",  " << imgs.size() << " images ##########\n";
+
+        if (!check_dataset(imgs, K_div)) {
+            std::cerr << "Parallel versions not correct on DIV2K 1/" << d << ": skipped.\n";
+            continue;
+        }
+        run_scaling(imgs, K_div, RUNS, max_threads,
+                    base + "/output/div2k_1_" + std::to_string(d) + ".csv");
+    }
+}
+
 int main() {
     const std::string base = PROJECT_DIR;
     const int K = 500;
@@ -460,6 +550,12 @@ int main() {
         run_vectorization(subset, K, RUNS, { 1, 4, 8 },
                           base + "/output/vectorization_" + std::string(SIMD_MODE_NAME) +
                           "_K" + std::to_string(K) + ".csv");
+    }
+
+    if (RUN_DIV2K) {
+        const int RUNS = 3;
+        const int MAX_THREADS_DIV2K = 8;
+        run_div2k(base, RUNS, MAX_THREADS_DIV2K);
     }
 
     return 0;
