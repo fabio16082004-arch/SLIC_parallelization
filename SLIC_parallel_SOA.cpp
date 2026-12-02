@@ -255,7 +255,7 @@ std::vector<int> find_clusters_soa_reduction(const LabImage& lab, const int &K, 
     int cols = static_cast<int>(std::lround(static_cast<double>(width)  / S));
     int rows = static_cast<int>(std::lround(static_cast<double>(height) / S));
     int n_cells = cols * rows;
-    double stepX = static_cast<double>(width)  / cols;
+    double stepX = static_cast<double>(width) / cols;
     double stepY = static_cast<double>(height) / rows;
     float  w = static_cast<float>(m) / S;
 
@@ -267,8 +267,8 @@ std::vector<int> find_clusters_soa_reduction(const LabImage& lab, const int &K, 
     std::vector<int> count_vec(Kc);
     double *sum_l = sum_l_vec.data(), *sum_a = sum_a_vec.data(), *sum_b = sum_b_vec.data();
     double *sum_x = sum_x_vec.data(), *sum_y = sum_y_vec.data();
-    int    *count = count_vec.data();
-    int    *lab_out = label.data();
+    int *count = count_vec.data();
+    int *lab_out = label.data();
 
     #pragma omp parallel default(none) \
             shared(lab, centers, lab_out, sum_l, sum_a, sum_b, sum_x, sum_y, count, \
@@ -290,7 +290,7 @@ std::vector<int> find_clusters_soa_reduction(const LabImage& lab, const int &K, 
                 reset_sums(Kc, sum_l, sum_a, sum_b, sum_x, sum_y, count);
             }
 
-            #pragma omp for collapse(2) schedule(dynamic, 16) \
+            #pragma omp for collapse(2) schedule(runtime) \
                     reduction(+: sum_l[0:Kc], sum_a[0:Kc], sum_b[0:Kc], \
                                  sum_x[0:Kc], sum_y[0:Kc], count[0:Kc])
             for (int gj = 0; gj < rows; gj++) {
@@ -346,8 +346,8 @@ std::vector<int> find_clusters_soa_atomic(const LabImage& lab, const int &K, con
     std::vector<int> count_vec(Kc);
     double *sum_l = sum_l_vec.data(), *sum_a = sum_a_vec.data(), *sum_b = sum_b_vec.data();
     double *sum_x = sum_x_vec.data(), *sum_y = sum_y_vec.data();
-    int    *count = count_vec.data();
-    int    *lab_out = label.data();
+    int *count = count_vec.data();
+    int *lab_out = label.data();
 
     #pragma omp parallel default(none) \
             shared(lab, centers, lab_out, sum_l, sum_a, sum_b, sum_x, sum_y, count, \
@@ -370,7 +370,7 @@ std::vector<int> find_clusters_soa_atomic(const LabImage& lab, const int &K, con
                 reset_sums(Kc, sum_l, sum_a, sum_b, sum_x, sum_y, count);
             }
 
-            #pragma omp for collapse(2) schedule(dynamic, 16)
+            #pragma omp for collapse(2) schedule(runtime)
             for (int gj = 0; gj < rows; gj++) {
                 for (int gi = 0; gi < cols; gi++) {
                     assign_tile(lab, centers, cell_start, cell_centers, gi, gj, rows, cols,
@@ -444,10 +444,10 @@ std::vector<int> find_clusters_soa_critical(const LabImage& lab, const int &K, c
                    cell_start, cell_centers, centers_occurrencies, cursor) \
             firstprivate(width, height, S, Kc, rows, cols, n_cells, stepX, stepY, w)
     {
-        std::vector<int>    candidate_centers, tile_lab;
-        std::vector<float>  tile_dist;
+        std::vector<int> candidate_centers, tile_lab;
+        std::vector<float> tile_dist;
         std::vector<double> ls_l, ls_a, ls_b, ls_x, ls_y;
-        std::vector<int>    ls_n;
+        std::vector<int> ls_n;
         int x_begin, x_end, y_begin, y_end;
 
         for (int i = 0; i < 10; i++) {
@@ -459,7 +459,7 @@ std::vector<int> find_clusters_soa_critical(const LabImage& lab, const int &K, c
                 reset_sums(Kc, sum_l, sum_a, sum_b, sum_x, sum_y, count);
             }
 
-            #pragma omp for collapse(2) schedule(dynamic, 16)
+            #pragma omp for collapse(2) schedule(runtime)
             for (int gj = 0; gj < rows; gj++) {
                 for (int gi = 0; gi < cols; gi++) {
                     assign_tile(lab, centers, cell_start, cell_centers, gi, gj, rows, cols,
@@ -510,7 +510,7 @@ std::vector<int> find_clusters_soa_atomic_pixel(const LabImage& lab, const int &
     std::vector<int> cursor(n_cells + 1, 0), cell_centers(Kc);
 
     std::vector<double> sum_l_vec(Kc), sum_a_vec(Kc), sum_b_vec(Kc), sum_x_vec(Kc), sum_y_vec(Kc);
-    std::vector<int>    count_vec(Kc);
+    std::vector<int> count_vec(Kc);
     double *sum_l = sum_l_vec.data(), *sum_a = sum_a_vec.data(), *sum_b = sum_b_vec.data();
     double *sum_x = sum_x_vec.data(), *sum_y = sum_y_vec.data();
     int    *count = count_vec.data();
@@ -534,7 +534,7 @@ std::vector<int> find_clusters_soa_atomic_pixel(const LabImage& lab, const int &
                 reset_sums(Kc, sum_l, sum_a, sum_b, sum_x, sum_y, count);
             }
 
-            #pragma omp for collapse(2) schedule(dynamic, 16)
+            #pragma omp for collapse(2) schedule(runtime)
             for (int gj = 0; gj < rows; gj++) {
                 for (int gi = 0; gi < cols; gi++) {
                     assign_tile(lab, centers, cell_start, cell_centers, gi, gj, rows, cols,
@@ -546,7 +546,7 @@ std::vector<int> find_clusters_soa_atomic_pixel(const LabImage& lab, const int &
                         const float* Lr = lab.L_row(y0);
                         const float* Ar = lab.A_row(y0);
                         const float* Br = lab.B_row(y0);
-                        const int*   lr = lab_out + y0 * width;
+                        const int* lr = lab_out + y0 * width;
                         for (int x0 = x_begin; x0 < x_end; x0++) {
                             int k = lr[x0];
                             if (k < 0) continue;
@@ -585,7 +585,13 @@ std::vector<int> find_clusters_parallel_soa(const LabImage& lab, const int &K, c
     return find_clusters_soa_reduction(lab, K, m);
 }
 
-std::vector<int> SLIC_parallel_soa(const LabImage& lab, const int &K) {
+std::vector<int> SLIC_parallel_soa(const LabImage& lab, const int &K,
+                                   ConnectivityWorkspace& ws) {
     std::vector<int> labels = find_clusters_parallel_soa(lab, K);
-    return reassign_labels(lab.width, lab.height, labels, K);
+    return reassign_labels_parallel(lab.width, lab.height, labels, K, ws);
+}
+
+std::vector<int> SLIC_parallel_soa(const LabImage& lab, const int &K) {
+    ConnectivityWorkspace ws;
+    return SLIC_parallel_soa(lab, K, ws);
 }

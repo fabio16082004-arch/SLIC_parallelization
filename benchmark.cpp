@@ -2,6 +2,8 @@
 // Created by fbi168 on 01/11/26.
 //
 #include "benchmark.h"
+#include <cmath>
+#include <algorithm>
 
 Stats compute_stats(std::vector<double> v) {
     Stats s;
@@ -20,17 +22,18 @@ Stats compute_stats(std::vector<double> v) {
 }
 
 std::vector<std::vector<double>> collect_samples(
-        std::vector<double> (*separated)(const cv::Mat&, const int&),
-        double (*total)(const cv::Mat&, const int&),
+        std::vector<double> (*separated)(const cv::Mat&, const int&, ConnectivityWorkspace&),
+        double (*total)(const cv::Mat&, const int&, ConnectivityWorkspace&),
         const cv::Mat& img, int K, int RUNS) {
 
-    separated(img, K);
-    total(img, K);
+    ConnectivityWorkspace ws;
+    separated(img, K, ws);
+    total(img, K, ws);
 
     std::vector<std::vector<double>> samples(4);
     for (int r = 0; r < RUNS; r++) {
-        samples[3].push_back(total(img, K));
-        std::vector<double> app = separated(img, K);
+        samples[3].push_back(total(img, K, ws));
+        std::vector<double> app = separated(img, K, ws);
         for (int j = 0; j < 3; j++)
             samples[j].push_back(app[j]);
     }
@@ -38,7 +41,8 @@ std::vector<std::vector<double>> collect_samples(
 }
 
 
-std::vector<double> get_time_SLIC_sequential_separated(const cv::Mat& img, const int &K) {
+std::vector<double> get_time_SLIC_sequential_separated(const cv::Mat& img, const int &K,
+                                                       ConnectivityWorkspace&) {
     std::vector<double> times;
 
     auto t0 = std::chrono::steady_clock::now();
@@ -59,7 +63,7 @@ std::vector<double> get_time_SLIC_sequential_separated(const cv::Mat& img, const
     return times;
 }
 
-double get_time_SLIC_sequential(const cv::Mat& img, const int &K) {
+double get_time_SLIC_sequential(const cv::Mat& img, const int &K, ConnectivityWorkspace&) {
     cv::Mat lab = bgr2lab(img);
 
     auto t0 = std::chrono::steady_clock::now();
@@ -68,7 +72,8 @@ double get_time_SLIC_sequential(const cv::Mat& img, const int &K) {
     return std::chrono::duration<double, std::milli>(t1 - t0).count();
 }
 
-std::vector<double> get_time_SLIC_parallel_separated(const cv::Mat& img, const int &K) {
+std::vector<double> get_time_SLIC_parallel_separated(const cv::Mat& img, const int &K,
+                                                     ConnectivityWorkspace&) {
     std::vector<double> times;
 
     auto t0 = std::chrono::steady_clock::now();
@@ -89,7 +94,7 @@ std::vector<double> get_time_SLIC_parallel_separated(const cv::Mat& img, const i
     return times;
 }
 
-double get_time_SLIC_parallel(const cv::Mat& img, const int &K) {
+double get_time_SLIC_parallel(const cv::Mat& img, const int &K, ConnectivityWorkspace&) {
     cv::Mat lab = bgr2lab_parallel(img);
 
     auto t0 = std::chrono::steady_clock::now();
@@ -98,7 +103,8 @@ double get_time_SLIC_parallel(const cv::Mat& img, const int &K) {
     return std::chrono::duration<double, std::milli>(t1 - t0).count();
 }
 
-std::vector<double> get_time_SLIC_soa_separated(const cv::Mat& img, const int &K) {
+std::vector<double> get_time_SLIC_soa_separated(const cv::Mat& img, const int &K,
+                                                ConnectivityWorkspace& ws) {
     std::vector<double> times;
 
     auto t0 = std::chrono::steady_clock::now();
@@ -112,18 +118,18 @@ std::vector<double> get_time_SLIC_soa_separated(const cv::Mat& img, const int &K
     times.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
 
     t0 = std::chrono::steady_clock::now();
-    std::vector<int> new_labels = reassign_labels(lab.width, lab.height, labels, K);
+    std::vector<int> new_labels = reassign_labels_parallel(lab.width, lab.height, labels, K, ws);
     t1 = std::chrono::steady_clock::now();
     times.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
 
     return times;
 }
 
-double get_time_SLIC_soa(const cv::Mat& img, const int &K) {
+double get_time_SLIC_soa(const cv::Mat& img, const int &K, ConnectivityWorkspace& ws) {
     LabImage lab = bgr2lab_soa(img);
 
     auto t0 = std::chrono::steady_clock::now();
-    SLIC_parallel_soa(lab, K);
+    SLIC_parallel_soa(lab, K, ws);
     auto t1 = std::chrono::steady_clock::now();
     return std::chrono::duration<double, std::milli>(t1 - t0).count();
 }

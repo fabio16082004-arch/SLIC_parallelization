@@ -63,16 +63,16 @@ std::vector<int> find_clusters_parallel_1(const cv::Mat& lab, const int &K, cons
     int S = static_cast<int>(std::lround(std::sqrt(static_cast<double>(N) / K)));
     int Kc = static_cast<int>(centers.size());
 
-    std::vector<int>    label(N, -1);
+    std::vector<int> label(N, -1);
     std::vector<double> dist(N);
 
     std::vector<double> sum_l_vec(Kc), sum_a_vec(Kc), sum_b_vec(Kc);
     std::vector<double> sum_x_vec(Kc), sum_y_vec(Kc);
-    std::vector<int>    count_vec(Kc);
+    std::vector<int> count_vec(Kc);
 
     double *sum_l = sum_l_vec.data(), *sum_a = sum_a_vec.data(), *sum_b = sum_b_vec.data();
     double *sum_x = sum_x_vec.data(), *sum_y = sum_y_vec.data();
-    int    *count = count_vec.data();
+    int *count = count_vec.data();
 
     #pragma omp parallel default(none) \
             shared(lab, centers, label, dist, sum_l, sum_a, sum_b, sum_x, sum_y, count, \
@@ -105,7 +105,7 @@ std::vector<int> find_clusters_parallel_1(const cv::Mat& lab, const int &K, cons
 
                     int idx = y * width + x;
                     if (D < dist[idx]) {
-                        dist[idx]  = D;
+                        dist[idx] = D;
                         label[idx] = k;
                     }
                 }
@@ -173,7 +173,7 @@ std::vector<int> find_clusters_parallel_2(const cv::Mat& lab, const int &K, cons
 
     std::vector<double> sum_l_vec(Kc), sum_a_vec(Kc), sum_b_vec(Kc);
     std::vector<double> sum_x_vec(Kc), sum_y_vec(Kc);
-    std::vector<int>    count_vec(Kc);
+    std::vector<int> count_vec(Kc);
 
     double *sum_l = sum_l_vec.data(), *sum_a = sum_a_vec.data(), *sum_b = sum_b_vec.data();
     double *sum_x = sum_x_vec.data(), *sum_y = sum_y_vec.data();
@@ -303,11 +303,11 @@ std::vector<int> find_clusters_parallel(const cv::Mat& lab, const int &K, const 
 
     std::vector<double> sum_l_vec(Kc), sum_a_vec(Kc), sum_b_vec(Kc);
     std::vector<double> sum_x_vec(Kc), sum_y_vec(Kc);
-    std::vector<int>    count_vec(Kc);
+    std::vector<int> count_vec(Kc);
 
     double *sum_l = sum_l_vec.data(), *sum_a = sum_a_vec.data(), *sum_b = sum_b_vec.data();
     double *sum_x = sum_x_vec.data(), *sum_y = sum_y_vec.data();
-    int    *count = count_vec.data();
+    int *count = count_vec.data();
 
        #pragma omp parallel default(none) \
             shared(lab, centers, label, sum_l, sum_a, sum_b, sum_x, sum_y, count, \
@@ -348,7 +348,7 @@ std::vector<int> find_clusters_parallel(const cv::Mat& lab, const int &K, const 
                 }
             }
 
-            #pragma omp for collapse(2) schedule(dynamic) \
+            #pragma omp for collapse(2) schedule(runtime) \
                     reduction(+: sum_l[0:Kc], sum_a[0:Kc], sum_b[0:Kc], \
                                  sum_x[0:Kc], sum_y[0:Kc], count[0:Kc])
             for (int gj = 0; gj < rows; gj++) {
@@ -399,7 +399,7 @@ std::vector<int> find_clusters_parallel(const cv::Mat& lab, const int &K, const 
 
                                 int tidx = (y0 - y_begin) * tw + (x0 - x_begin);
                                 if (D < tile_dist[tidx]) {
-                                    tile_dist[tidx]        = D;
+                                    tile_dist[tidx] = D;
                                     label[y0 * width + x0] = k;
                                 }
                             }
@@ -446,6 +446,133 @@ int get_backup_label(const std::vector<int>& new_labels,
     if (x < width - 1  && new_labels[y * width + (x + 1)] != -1) return new_labels[y * width + (x + 1)];
     if (y < height - 1 && new_labels[(y + 1) * width + x] != -1) return new_labels[(y + 1) * width + x];
     return -1;
+}
+static int uf_find(const std::vector<int>& parent, int x) {
+    while (parent[x] != x) x = parent[x];
+    return x;
+}
+
+static void uf_unite(std::vector<int>& parent, int a, int b) {
+    int ra = uf_find(parent, a), rb = uf_find(parent, b);
+    if (ra == rb) return;
+    if (ra < rb) parent[rb] = ra;
+    else parent[ra] = rb;
+}
+
+// Grows the work buffers of the connectivity step only when a larger image
+// arrives: after the first call, the same memory is reused and no new page
+// is touched (see the Challenges section of the report).
+static void ensure_capacity(ConnectivityWorkspace& ws, int N) {
+    if (static_cast<int>(ws.parent.size()) < N) {
+        ws.parent.resize(N);
+        ws.root.resize(N);
+        ws.comp_size.resize(N);
+        ws.final_lab.resize(N);
+    }
+}
+
+std::vector<int> reassign_labels_parallel(int width, int height,
+                                          const std::vector<int>& labels, const int &K,
+                                          ConnectivityWorkspace& ws) {
+    int N = width * height;
+    double threshold = static_cast<double>(N) / (4.0 * K);
+
+    ensure_capacity(ws, N);
+    std::vector<int>& parent = ws.parent;
+    std::vector<int>& root = ws.root;
+    std::vector<int>& comp_size = ws.comp_size;
+    std::vector<int>& final_lab = ws.final_lab;
+
+    std::vector<int> new_labels(N);
+    std::vector<std::vector<int>> strip_roots;
+    std::vector<int> y0;
+    int n_strips = 0;
+
+    #pragma omp parallel default(none) \
+            shared(parent, labels, new_labels, root, comp_size, final_lab, strip_roots, y0, n_strips) \
+            firstprivate(width, height, N, threshold)
+    {
+        #pragma omp for schedule(static)
+        for (int i = 0; i < N; i++) {
+            parent[i] = i;
+            comp_size[i] = 0;
+        }
+
+        #pragma omp single
+        {
+            n_strips = std::min(omp_get_num_threads(), height);
+            y0.resize(n_strips + 1);
+            for (int s = 0; s <= n_strips; s++)
+                y0[s] = s * height / n_strips;
+            strip_roots.resize(n_strips);
+        }
+
+        #pragma omp for schedule(static)
+        for (int s = 0; s < n_strips; s++) {
+            for (int y = y0[s]; y < y0[s + 1]; y++) {
+                for (int x = 0; x < width; x++) {
+                    int i = y * width + x;
+                    if (x > 0 && labels[i] == labels[i - 1]) uf_unite(parent, i, i - 1);
+                    if (y > y0[s] && labels[i] == labels[i - width]) uf_unite(parent, i, i - width);
+                }
+            }
+        }
+
+        #pragma omp single
+        {
+            for (int s = 1; s < n_strips; s++) {
+                for (int x = 0; x < width; x++) {
+                    int a = (y0[s] - 1) * width + x;
+                    int b = y0[s] * width + x;
+                    if (labels[a] == labels[b]) uf_unite(parent, a, b);
+                }
+            }
+        }
+
+        #pragma omp for schedule(static)
+        for (int s = 0; s < n_strips; s++) {
+            strip_roots[s].clear();
+            for (int i = y0[s] * width; i < y0[s + 1] * width; i++) {
+                root[i] = uf_find(parent, i);
+                if (root[i] == i) strip_roots[s].push_back(i);
+            }
+        }
+
+        #pragma omp for schedule(static)
+        for (int y = 0; y < height; y++) {
+            const int* rr = root.data() + y * width;
+            int x = 0;
+            while (x < width) {
+                int r = rr[x];
+                int start = x;
+                while (x < width && rr[x] == r) x++;
+                #pragma omp atomic
+                comp_size[r] += x - start;
+            }
+        }
+
+        #pragma omp single
+        {
+            int next = 0;
+            for (int s = 0; s < n_strips; s++) {
+                for (int r : strip_roots[s]) {
+                    int x = r % width, y = r / width;
+                    int nb = (x > 0) ? r - 1 : (y > 0) ? r - width : -1;
+
+                    if (comp_size[r] < threshold && nb != -1)
+                        final_lab[r] = final_lab[root[nb]];
+                    else
+                        final_lab[r] = next++;
+                }
+            }
+        }
+
+        #pragma omp for schedule(static)
+        for (int i = 0; i < N; i++)
+            new_labels[i] = final_lab[root[i]];
+    }
+
+    return new_labels;
 }
 
 std::vector<int> reassign_labels(int width, int height, const std::vector<int>& labels, const int &K) {
