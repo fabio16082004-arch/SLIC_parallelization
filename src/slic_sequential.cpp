@@ -1,77 +1,23 @@
-#include <iostream>
-#include <filesystem>
+//
+// Sequential version of SLIC (baseline).
+//
+
 #include <cmath>
-#include <opencv2/opencv.hpp>
 #include <limits>
 #include <algorithm>
+#include <vector>
+#include <omp.h>
+#include <opencv2/opencv.hpp>
 #include "slic.h"
+#include "slic_internal.h"
 
-cv::Mat draw_boundaries(const cv::Mat& img, const std::vector<int>& labels) {
-    cv::Mat out = img.clone();
-    int W = img.cols, H = img.rows;
-    for (int y = 0; y < H - 1; y++) {
-        for (int x = 0; x < W - 1; x++) {
-            int l = labels[y * W + x];
-            if (l != labels[y * W + x + 1] || l != labels[(y + 1) * W + x])
-                out.at<cv::Vec3b>(y, x) = cv::Vec3b(0, 0, 255);
-        }
-    }
-    return out;
-}
-
-
-float srgb_to_linear(unsigned char v) {
-    float c = v / 255.0f;
-    return c <= 0.04045f ? c / 12.92f
-                         : std::pow((c + 0.055f) / 1.055f, 2.4f);
-}
-
-float lab_f(float t) {
-    return t > 0.008856f ? std::cbrt(t)
-                         : 7.787f * t + 16.0f / 116.0f;
-}
-
-void rgb2lab(unsigned char R, unsigned char G, unsigned char B,
-             float& L, float& a, float& b) {
-    float r  = srgb_to_linear(R);
-    float g  = srgb_to_linear(G);
-    float bl = srgb_to_linear(B);
-
-    float X = (0.4124564f * r + 0.3575761f * g + 0.1804375f * bl) / 0.95047f;
-    float Y = (0.2126729f * r + 0.7151522f * g + 0.0721750f * bl) / 1.00000f;
-    float Z = (0.0193339f * r + 0.1191920f * g + 0.9503041f * bl) / 1.08883f;
-
-    // 3. XYZ -> Lab
-    float fx = lab_f(X);
-    float fy = lab_f(Y);
-    float fz = lab_f(Z);
-
-    L = 116.0f * fy - 16.0f;
-    a = 500.0f * (fx - fy);
-    b = 200.0f * (fy - fz);
-}
-cv::Mat bgr2lab(const cv::Mat& img) {
-    cv::Mat lab(img.rows, img.cols, CV_32FC3);
-
-    for (int y = 0; y < img.rows; y++) {
-        for (int x = 0; x < img.cols; x++) {
-            cv::Vec3b p = img.at<cv::Vec3b>(y, x);
-            float L, a, b;
-            rgb2lab(p[2], p[1], p[0], L, a, b);
-            lab.at<cv::Vec3f>(y, x) = cv::Vec3f(L, a, b);
-        }
-    }
-    return lab;
-}
-
-/*STEP - 1 & 2: INITIALISING CENTERS*/
 double gradient(const cv::Mat& lab, int x, int y) {
     cv::Vec3f dx = lab.at<cv::Vec3f>(y, x + 1) - lab.at<cv::Vec3f>(y, x - 1);
     cv::Vec3f dy = lab.at<cv::Vec3f>(y + 1, x) - lab.at<cv::Vec3f>(y - 1, x);
     return dx.dot(dx) + dy.dot(dy);
 }
 
-void perturbe_center(const cv::Mat& lab, int &x, int &y) {
+void perturb_center(const cv::Mat& lab, int &x, int &y) {
     int min_x = x;
     int min_y = y;
     double grad = gradient(lab, x, y);
@@ -99,7 +45,7 @@ std::vector<Pixel> initialize_centers(const cv::Mat& lab, const int &K) {
     int cols = static_cast<int>(std::lround(static_cast<double>(width)  / S));
     int rows = static_cast<int>(std::lround(static_cast<double>(height) / S));
 
-    double stepX = static_cast<double>(width)  / cols;
+    double stepX = static_cast<double>(width) / cols;
     double stepY = static_cast<double>(height) / rows;
 
     std::vector<Pixel> centers;
@@ -110,7 +56,7 @@ std::vector<Pixel> initialize_centers(const cv::Mat& lab, const int &K) {
             int x = static_cast<int>(stepX * (0.5 + i));
             int y = static_cast<int>(stepY * (0.5 + j));
 
-            perturbe_center(lab, x, y);
+            perturb_center(lab, x, y);
 
             cv::Vec3f p = lab.at<cv::Vec3f>(y, x);
 
@@ -119,7 +65,6 @@ std::vector<Pixel> initialize_centers(const cv::Mat& lab, const int &K) {
     }
     return centers;
 }
-
 
 std::vector<int> find_clusters(const cv::Mat& lab, const int &K, const int &m) {
     std::vector<Pixel> centers = initialize_centers(lab, K);
@@ -152,7 +97,7 @@ std::vector<int> find_clusters(const cv::Mat& lab, const int &K, const int &m) {
 
                     int idx = y * width + x;
                     if (D < dist[idx]) {
-                        dist[idx]  = D;
+                        dist[idx] = D;
                         label[idx] = k;
                     }
                 }
@@ -194,6 +139,6 @@ std::vector<int> find_clusters(const cv::Mat& lab, const int &K, const int &m) {
 
 std::vector<int> SLIC_sequential(const cv::Mat& lab, const int &K) {
     std::vector<int> labels = find_clusters(lab, K);
-    std::vector<int> new_labels = reassign_labels(lab.cols, lab.rows, labels, K);
+    std::vector<int> new_labels = enforce_connectivity_floodfill(lab.cols, lab.rows, labels, K);
     return new_labels;
 }

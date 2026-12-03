@@ -1,95 +1,26 @@
-#include "slic.h"
-#include "benchmark.h"
+//
+// Experiments of the report. Each one writes its results to a CSV file.
+//
+
 #include <omp.h>
 #include <iostream>
 #include <iomanip>
 #include <fstream>
-#include <filesystem>
 #include <algorithm>
 #include <vector>
 #include <string>
 #include <utility>
 #include <cmath>
-#include <climits>
 #include <chrono>
 #include <sys/resource.h>
+#include "slic.h"
+#include "slic_variants.h"
+#include "benchmark.h"
+#include "correctness.h"
+#include "datasets.h"
+#include "experiments.h"
 
-namespace fs = std::filesystem;
-
-const bool RUN_SCALING = false;
-const bool RUN_SCHEDULING = true;
-const bool RUN_SYNC = false;
-const bool RUN_VECTORIZATION = false;
-const bool RUN_DIV2K = false;
-const bool RUN_CONNECT = false;
-const bool RUN_STRATEGIES = false;
-
-int count_boundary_differences(const std::vector<int>& a, const std::vector<int>& b,
-                               int width, int height) {
-    int diff = 0;
-    for (int y = 0; y < height - 1; y++)
-        for (int x = 0; x < width - 1; x++) {
-            int i = y * width + x;
-            bool border_a = a[i] != a[i + 1] || a[i] != a[i + width];
-            bool border_b = b[i] != b[i + 1] || b[i] != b[i + width];
-            if (border_a != border_b) diff++;
-        }
-    return diff;
-}
-
-bool check_dataset(const std::vector<cv::Mat>& images, int K) {
-    const double TOL = 0.5;
-    long long n_pixels = 0, diff_aos = 0, diff_soa = 0;
-    double worst_aos = 0.0, worst_soa = 0.0;
-
-    ConnectivityWorkspace ws;
-    for (const cv::Mat& img : images) {
-        cv::Mat  lab_aos = bgr2lab(img);
-        LabImage lab_soa = bgr2lab_soa(img);
-        int W = img.cols, H = img.rows, N = W * H;
-
-        std::vector<int> l_seq = SLIC_sequential(lab_aos, K);
-        std::vector<int> l_aos = SLIC_parallel(lab_aos, K);
-        std::vector<int> l_soa = SLIC_parallel_soa(lab_soa, K, ws);
-
-        int da = count_boundary_differences(l_seq, l_aos, W, H);
-        int ds = count_boundary_differences(l_seq, l_soa, W, H);
-
-        n_pixels += N;
-        diff_aos += da;
-        diff_soa += ds;
-        worst_aos = std::max(worst_aos, 100.0 * da / N);
-        worst_soa = std::max(worst_soa, 100.0 * ds / N);
-    }
-
-    std::cout << "===== CORRECTNESS on " << images.size() << " images (boundary pixels) =====\n"
-              << std::fixed << std::setprecision(4)
-              << "AoS: " << diff_aos << " different boundary pixels in total ("
-              << 100.0 * diff_aos / n_pixels << "%), worst image " << worst_aos << "%\n"
-              << "SoA: " << diff_soa << " different boundary pixels in total ("
-              << 100.0 * diff_soa / n_pixels << "%), worst image " << worst_soa << "%\n\n";
-
-    return worst_aos < TOL && worst_soa < TOL;
-}
-
-
-std::vector<cv::Mat> load_images(const std::string& base, const std::vector<std::string>& splits) {
-    std::vector<fs::path> paths;
-    for (const std::string& split : splits)
-        for (const auto& entry : fs::directory_iterator(base + "/archive/images/" + split))
-            if (entry.path().extension() == ".jpg")
-                paths.push_back(entry.path());
-    std::sort(paths.begin(), paths.end());
-
-    std::vector<cv::Mat> images;
-    for (const fs::path& p : paths) {
-        cv::Mat img = cv::imread(p.string());
-        if (!img.empty()) images.push_back(img);
-    }
-    return images;
-}
-
-std::vector<std::vector<double>> dataset_samples(
+static std::vector<std::vector<double>> dataset_samples(
         std::vector<double> (*separated)(const cv::Mat&, const int&, ConnectivityWorkspace&),
         double (*total)(const cv::Mat&, const int&, ConnectivityWorkspace&),
         const std::vector<cv::Mat>& images, int K, int RUNS) {
@@ -97,8 +28,8 @@ std::vector<std::vector<double>> dataset_samples(
     ConnectivityWorkspace ws;
 
     for (const cv::Mat& img : images) {
-        separated(img, K,ws);
-        total(img, K,ws);
+        separated(img, K, ws);
+        total(img, K, ws);
     }
 
     std::vector<std::vector<double>> samples(4);
@@ -116,7 +47,7 @@ std::vector<std::vector<double>> dataset_samples(
     return samples;
 }
 
-std::vector<Stats> phase_stats(const std::vector<std::vector<double>>& samples) {
+static std::vector<Stats> phase_stats(const std::vector<std::vector<double>>& samples) {
     std::vector<Stats> s(samples.size());
     for (size_t j = 0; j < samples.size(); j++)
         s[j] = compute_stats(samples[j]);
@@ -129,11 +60,11 @@ struct CoreTimes {
     double wall = 0.0, user = 0.0, sys = 0.0;     // ms
 };
 
-double timeval_ms(const timeval& tv) {
+static double timeval_ms(const timeval& tv) {
     return tv.tv_sec * 1e3 + tv.tv_usec / 1e3;
 }
 
-CoreTimes interval_times(const rusage& r0, const rusage& r1,
+static CoreTimes interval_times(const rusage& r0, const rusage& r1,
                          std::chrono::steady_clock::time_point t0,
                          std::chrono::steady_clock::time_point t1) {
     CoreTimes t;
@@ -143,7 +74,7 @@ CoreTimes interval_times(const rusage& r0, const rusage& r1,
     return t;
 }
 
-CoreTimes core_times_sequential(const cv::Mat& img, const int& K, ConnectivityWorkspace&) {
+static CoreTimes core_times_sequential(const cv::Mat& img, const int& K, ConnectivityWorkspace&) {
     cv::Mat lab = bgr2lab(img);
     rusage r0, r1;
     getrusage(RUSAGE_SELF, &r0);
@@ -154,18 +85,18 @@ CoreTimes core_times_sequential(const cv::Mat& img, const int& K, ConnectivityWo
     return interval_times(r0, r1, t0, t1);
 }
 
-CoreTimes core_times_aos(const cv::Mat& img, const int& K, ConnectivityWorkspace&) {
+static CoreTimes core_times_aos(const cv::Mat& img, const int& K, ConnectivityWorkspace&) {
     cv::Mat lab = bgr2lab(img);
     rusage r0, r1;
     getrusage(RUSAGE_SELF, &r0);
     auto t0 = std::chrono::steady_clock::now();
-    std::vector<int> labels = SLIC_parallel(lab, K);
+    std::vector<int> labels = SLIC_parallel_aos(lab, K);
     auto t1 = std::chrono::steady_clock::now();
     getrusage(RUSAGE_SELF, &r1);
     return interval_times(r0, r1, t0, t1);
 }
 
-CoreTimes core_times_soa(const cv::Mat& img, const int& K, ConnectivityWorkspace& ws) {
+static CoreTimes core_times_soa(const cv::Mat& img, const int& K, ConnectivityWorkspace& ws) {
     LabImage lab = bgr2lab_soa(img);
     rusage r0, r1;
     getrusage(RUSAGE_SELF, &r0);
@@ -176,11 +107,10 @@ CoreTimes core_times_soa(const cv::Mat& img, const int& K, ConnectivityWorkspace
     return interval_times(r0, r1, t0, t1);
 }
 
-// samples[grandezza][ripetizione]: 0 wall, 1 user, 2 system (ms per passata, solo core)
-std::vector<std::vector<double>> cpu_samples(CoreTimes (*core)(const cv::Mat&, const int&, ConnectivityWorkspace&),
+static std::vector<std::vector<double>> cpu_samples(CoreTimes (*core)(const cv::Mat&, const int&, ConnectivityWorkspace&),
                                              const std::vector<cv::Mat>& images, int K, int RUNS) {
     ConnectivityWorkspace ws;
-    for (const cv::Mat& img : images) core(img, K, ws);          // riscaldamento
+    for (const cv::Mat& img : images) core(img, K, ws);
 
     std::vector<std::vector<double>> samples(3);
     for (int r = 0; r < RUNS; r++) {
@@ -189,7 +119,7 @@ std::vector<std::vector<double>> cpu_samples(CoreTimes (*core)(const cv::Mat&, c
             CoreTimes t = core(img, K, ws);
             sum.wall += t.wall;
             sum.user += t.user;
-            sum.sys  += t.sys;
+            sum.sys += t.sys;
         }
         samples[0].push_back(sum.wall);
         samples[1].push_back(sum.user);
@@ -198,7 +128,7 @@ std::vector<std::vector<double>> cpu_samples(CoreTimes (*core)(const cv::Mat&, c
     return samples;
 }
 
-void write_cpu_row(std::ofstream& csv, const std::string& version, int p,
+static void write_cpu_row(std::ofstream& csv, const std::string& version, int p,
                    const std::vector<Stats>& c) {
     double utilization = (c[1].mean + c[2].mean) / (p * c[0].mean);
     csv << version << "," << p << "," << c[0].mean << "," << c[0].std << ","
@@ -206,15 +136,16 @@ void write_cpu_row(std::ofstream& csv, const std::string& version, int p,
         << utilization << "\n";
 }
 
-void print_cpu_row(const std::string& version, int p, const std::vector<Stats>& c) {
+static void print_cpu_row(const std::string& version, int p, const std::vector<Stats>& c) {
     double utilization = (c[1].mean + c[2].mean) / (p * c[0].mean);
     std::cout << std::fixed << std::setprecision(2)
-              << std::left  << std::setw(10) << version
+              << std::left << std::setw(10) << version
               << std::right << std::setw(14) << c[0].mean
               << std::setw(14) << c[1].mean
               << std::setw(14) << c[2].mean
               << std::setw(14) << utilization << "\n";
 }
+
 
 void run_scaling(const std::vector<cv::Mat>& images, int K, int RUNS,
                  const std::vector<int>& thread_counts, const std::string& csv_path) {
@@ -222,7 +153,7 @@ void run_scaling(const std::vector<cv::Mat>& images, int K, int RUNS,
 
     std::cout << "Measuring sequential version...\n";
     std::vector<Stats> seq = phase_stats(
-            dataset_samples(get_time_SLIC_sequential_separated, get_time_SLIC_sequential,
+            dataset_samples(get_time_sequential_separated, get_time_sequential,
                             images, K, RUNS));
     std::cout << "Sequential core total: " << mean_std(seq[3]) << " ms  ("
               << seq[3].mean / 1000.0 << " s per pass)\n";
@@ -248,10 +179,10 @@ void run_scaling(const std::vector<cv::Mat>& images, int K, int RUNS,
         std::cout << "\nMeasuring parallel versions with " << n_threads << " threads...\n";
 
         std::vector<Stats> aos = phase_stats(
-                dataset_samples(get_time_SLIC_parallel_separated, get_time_SLIC_parallel,
+                dataset_samples(get_time_aos_separated, get_time_aos,
                                 images, K, RUNS));
         std::vector<Stats> soa = phase_stats(
-                dataset_samples(get_time_SLIC_soa_separated, get_time_SLIC_soa,
+                dataset_samples(get_time_soa_separated, get_time_soa,
                                 images, K, RUNS));
         std::vector<Stats> aos_cpu = phase_stats(cpu_samples(core_times_aos, images, K, RUNS));
         std::vector<Stats> soa_cpu = phase_stats(cpu_samples(core_times_soa, images, K, RUNS));
@@ -264,8 +195,8 @@ void run_scaling(const std::vector<cv::Mat>& images, int K, int RUNS,
                   << std::right << std::setw(w_ms) << "sequential"
                   << std::setw(w_ms) << "par AoS"
                   << std::setw(w_ms) << "par SoA"
-                  << std::setw(w_s)  << "S AoS"
-                  << std::setw(w_s)  << "S SoA" << "\n";
+                  << std::setw(w_s) << "S AoS"
+                  << std::setw(w_s) << "S SoA" << "\n";
         std::cout << line << "\n";
 
         std::cout << std::fixed << std::setprecision(2);
@@ -274,7 +205,7 @@ void run_scaling(const std::vector<cv::Mat>& images, int K, int RUNS,
             double s_aos = seq[j].mean / aos[j].mean;
             double s_soa = seq[j].mean / soa[j].mean;
 
-            std::cout << std::left  << std::setw(w_name) << PHASES[j]
+            std::cout << std::left << std::setw(w_name) << PHASES[j]
                       << std::right << std::setw(w_ms) << mean_std(seq[j])
                       << std::setw(w_ms) << mean_std(aos[j])
                       << std::setw(w_ms) << mean_std(soa[j])
@@ -288,10 +219,10 @@ void run_scaling(const std::vector<cv::Mat>& images, int K, int RUNS,
                 << soa[j].std << "," << soa[j].min << "," << soa[j].max << ","
                 << soa[j].median << "," << s_soa << "\n";
         }
-        csv.flush();                                 // salva subito, nel caso di interruzione
+        csv.flush();
 
         std::cout << "\nCPU time of the core (ms per pass, summed over all threads)\n"
-                  << std::left  << std::setw(10) << "version"
+                  << std::left << std::setw(10) << "version"
                   << std::right << std::setw(14) << "wall"
                   << std::setw(14) << "user"
                   << std::setw(14) << "system"
@@ -311,9 +242,9 @@ void run_scaling(const std::vector<cv::Mat>& images, int K, int RUNS,
 void run_scheduling(const std::vector<cv::Mat>& images, int K, int RUNS,
                     const std::vector<int>& thread_counts, const std::string& csv_path) {
     const std::vector<std::pair<omp_sched_t, std::string>> schedules = {
-        { omp_sched_static,  "static"  },
-        { omp_sched_dynamic, "dynamic" },
-        { omp_sched_guided,  "guided"  },
+        { omp_sched_static, "static"},
+        { omp_sched_dynamic,"dynamic"},
+        { omp_sched_guided,"guided"},
     };
     const std::vector<int> chunks = { 0, 1, 2, 4, 8, 16, 32 };   // 0 = default del tipo
 
@@ -321,7 +252,7 @@ void run_scheduling(const std::vector<cv::Mat>& images, int K, int RUNS,
               << RUNS << " runs per configuration\n"
               << "Measuring sequential reference...\n";
     std::vector<Stats> seq = phase_stats(
-            dataset_samples(get_time_SLIC_sequential_separated, get_time_SLIC_sequential,
+            dataset_samples(get_time_sequential_separated, get_time_sequential,
                             images, K, RUNS));
 
     std::ofstream csv(csv_path);
@@ -347,10 +278,10 @@ void run_scheduling(const std::vector<cv::Mat>& images, int K, int RUNS,
                 omp_set_schedule(kind, chunk);
 
                 std::vector<Stats> aos = phase_stats(
-                        dataset_samples(get_time_SLIC_parallel_separated, get_time_SLIC_parallel,
+                        dataset_samples(get_time_aos_separated, get_time_aos,
                                         images, K, RUNS));
                 std::vector<Stats> soa = phase_stats(
-                        dataset_samples(get_time_SLIC_soa_separated, get_time_SLIC_soa,
+                        dataset_samples(get_time_soa_separated, get_time_soa,
                                         images, K, RUNS));
 
                 std::string chunk_label = (chunk == 0) ? "default" : std::to_string(chunk);
@@ -379,13 +310,13 @@ void run_scheduling(const std::vector<cv::Mat>& images, int K, int RUNS,
     std::cout << "\nScheduling results saved in " << csv_path << "\n";
 }
 
-std::vector<std::vector<double>> sync_samples(
+static std::vector<std::vector<double>> sync_samples(
         std::vector<int> (*fc)(const LabImage&, const int&, const int&),
         const std::vector<LabImage>& labs, int K, int RUNS) {
 
     for (const LabImage& lab : labs) {
         std::vector<int> labels = fc(lab, K, 10);
-        reassign_labels(lab.width, lab.height, labels, K);
+        enforce_connectivity_floodfill(lab.width, lab.height, labels, K);
     }
 
     std::vector<std::vector<double>> samples(3);
@@ -395,7 +326,7 @@ std::vector<std::vector<double>> sync_samples(
             auto t0 = std::chrono::steady_clock::now();
             std::vector<int> labels = fc(lab, K, 10);
             auto t1 = std::chrono::steady_clock::now();
-            std::vector<int> final_labels = reassign_labels(lab.width, lab.height, labels, K);
+            std::vector<int> final_labels = enforce_connectivity_floodfill(lab.width, lab.height, labels, K);
             auto t2 = std::chrono::steady_clock::now();
 
             t_fc   += std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -416,17 +347,16 @@ void run_sync(const std::vector<cv::Mat>& images, int K, int RUNS,
         std::vector<int> (*fc)(const LabImage&, const int&, const int&);
     };
     const std::vector<Variant> variants = {
-        { "reduction", find_clusters_soa_reduction    },
-        { "atomic",find_clusters_soa_atomic       },
-        { "critical", find_clusters_soa_critical     },
-        { "atomic_pixel", find_clusters_soa_atomic_pixel },
+        {"reduction", find_clusters_soa_reduction},
+        {"atomic",find_clusters_soa_atomic},
+        {"critical", find_clusters_soa_critical}
     };
     const std::vector<std::string> phases = { "find_clusters", "reassign_labels", "core total" };
 
     std::vector<LabImage> labs;
     for (const cv::Mat& img : images) labs.push_back(bgr2lab_soa(img));
 
-    omp_set_num_threads(4);
+    omp_set_num_threads(8);
     std::cout << "===== SYNC VARIANTS: CORRECTNESS on " << images.size() << " images =====\n";
     for (const Variant& v : variants) {
         double worst = 0.0;
@@ -434,8 +364,8 @@ void run_sync(const std::vector<cv::Mat>& images, int K, int RUNS,
             cv::Mat lab_aos = bgr2lab(images[i]);
             int W = images[i].cols, H = images[i].rows;
             std::vector<int> l_seq = SLIC_sequential(lab_aos, K);
-            std::vector<int> l_var = reassign_labels(W, H, v.fc(labs[i], K, 10), K);
-            worst = std::max(worst, 100.0 * count_boundary_differences(l_seq, l_var, W, H) / (W * H));
+            std::vector<int> l_var = enforce_connectivity_floodfill(W, H, v.fc(labs[i], K, 10), K);
+            worst = std::max(worst,100.0 * count_boundary_differences(l_seq, l_var, W, H) / (W * H));
         }
         std::cout << std::left << std::setw(14) << v.name << " worst image: "
                   << std::fixed << std::setprecision(4) << worst << "% boundary pixels"
@@ -444,7 +374,7 @@ void run_sync(const std::vector<cv::Mat>& images, int K, int RUNS,
 
     std::cout << "\nMeasuring sequential reference...\n";
     std::vector<Stats> seq4 = phase_stats(
-            dataset_samples(get_time_SLIC_sequential_separated, get_time_SLIC_sequential,
+            dataset_samples(get_time_sequential_separated, get_time_sequential,
                             images, K, RUNS));
     std::vector<Stats> seq = { seq4[1], seq4[2], seq4[3] };
 
@@ -458,7 +388,7 @@ void run_sync(const std::vector<cv::Mat>& images, int K, int RUNS,
         omp_set_num_threads(p);
         std::cout << "\n===== SYNC VARIANTS, " << p << " THREADS =====\n"
                   << "times in ms for one pass (mean ± std)\n\n"
-                  << std::left  << std::setw(14) << "variant"
+                  << std::left << std::setw(14) << "variant"
                   << std::right << std::setw(22) << "find_clusters"
                   << std::setw(22) << "core total"
                   << std::setw(12) << "S core" << "\n"
@@ -483,7 +413,7 @@ void run_sync(const std::vector<cv::Mat>& images, int K, int RUNS,
     std::cout << "\nSync results saved in " << csv_path << "\n";
 }
 
-void write_vec_rows(std::ofstream& csv, const std::string& version, int p,
+static void write_vec_rows(std::ofstream& csv, const std::string& version, int p,
                     const std::vector<Stats>& st) {
     for (int j = 0; j < 4; j++)
         csv << SIMD_MODE_NAME << "," << version << "," << p << "," << PHASES[j] << ","
@@ -501,12 +431,12 @@ void run_vectorization(const std::vector<cv::Mat>& images, int K, int RUNS,
     csv << "simd,version,threads,phase,mean_ms,std_ms,min_ms,max_ms,median_ms\n";
 
     std::vector<Stats> seq = phase_stats(
-            dataset_samples(get_time_SLIC_sequential_separated, get_time_SLIC_sequential,
+            dataset_samples(get_time_sequential_separated, get_time_sequential,
                             images, K, RUNS));
     write_vec_rows(csv, "seq", 1, seq);
 
     std::cout << std::fixed << std::setprecision(2)
-              << std::left  << std::setw(10) << "threads"
+              << std::left << std::setw(10) << "threads"
               << std::right << std::setw(22) << "sequential"
               << std::setw(22) << "AoS"
               << std::setw(22) << "SoA" << "\n"
@@ -516,10 +446,10 @@ void run_vectorization(const std::vector<cv::Mat>& images, int K, int RUNS,
         omp_set_num_threads(p);
 
         std::vector<Stats> aos = phase_stats(
-                dataset_samples(get_time_SLIC_parallel_separated, get_time_SLIC_parallel,
+                dataset_samples(get_time_aos_separated, get_time_aos,
                                 images, K, RUNS));
         std::vector<Stats> soa = phase_stats(
-                dataset_samples(get_time_SLIC_soa_separated, get_time_SLIC_soa,
+                dataset_samples(get_time_soa_separated, get_time_soa,
                                 images, K, RUNS));
 
         write_vec_rows(csv, "aos", p, aos);
@@ -535,60 +465,7 @@ void run_vectorization(const std::vector<cv::Mat>& images, int K, int RUNS,
     std::cout << "\nVectorization results saved in " << csv_path << "\n\n";
 }
 
-std::vector<cv::Mat> load_png_images(const std::string& dir, size_t max_n) {
-    std::vector<fs::path> paths;
-    for (const auto& entry : fs::directory_iterator(dir))
-        if (entry.path().extension() == ".png")
-            paths.push_back(entry.path());
-    std::sort(paths.begin(), paths.end());
-    if (paths.size() > max_n) paths.resize(max_n);
-
-    std::vector<cv::Mat> images;
-    for (const fs::path& p : paths) {
-        cv::Mat img = cv::imread(p.string());
-        if (!img.empty()) images.push_back(img);
-    }
-    return images;
-}
-
-cv::Mat to_landscape(const cv::Mat& img) {
-    if (img.rows <= img.cols) return img;
-    cv::Mat r;
-    cv::rotate(img, r, cv::ROTATE_90_CLOCKWISE);
-    return r;
-}
-
-std::vector<cv::Mat> crop_to_common_size(const std::vector<cv::Mat>& images) {
-    std::vector<cv::Mat> land;
-    int min_w = INT_MAX, min_h = INT_MAX;
-    for (const cv::Mat& img : images) {
-        cv::Mat l = to_landscape(img);
-        min_w = std::min(min_w, l.cols);
-        min_h = std::min(min_h, l.rows);
-        land.push_back(l);
-    }
-
-    std::vector<cv::Mat> out;
-    for (const cv::Mat& l : land) {
-        int x = (l.cols - min_w) / 2, y = (l.rows - min_h) / 2;
-        out.push_back(l(cv::Rect(x, y, min_w, min_h)).clone());
-    }
-    return out;
-}
-
-std::vector<cv::Mat> downscale_images(const std::vector<cv::Mat>& images, double pixel_fraction) {
-    if (pixel_fraction >= 1.0) return images;
-    double side = std::sqrt(pixel_fraction);
-    std::vector<cv::Mat> out;
-    for (const cv::Mat& img : images) {
-        cv::Mat r;
-        cv::resize(img, r, cv::Size(), side, side, cv::INTER_AREA);
-        out.push_back(r);
-    }
-    return out;
-}
-
-void run_div2k(const std::string& base, int RUNS) {
+void run_div2k(const std::string& base, const std::string& out_dir, int RUNS) {
     const size_t N_IMAGES = 20;
     const int S_TARGET = 18;
 
@@ -617,91 +494,19 @@ void run_div2k(const std::string& base, int RUNS) {
             continue;
         }
         run_scaling(imgs, K_div, RUNS, { 1, 2, 4, 8 },
-                    base + "/output/div2k_1_" + std::to_string(d) + ".csv");
+                    out_dir + "/div2k_1_" + std::to_string(d) + ".csv");
     }
 }
 
-
-int count_different(const std::vector<int>& a, const std::vector<int>& b) {
-    if (a.size() != b.size()) return -1;
-    int diff = 0;
-    for (size_t i = 0; i < a.size(); i++)
-        if (a[i] != b[i]) diff++;
-    return diff;
-}
-
-std::vector<double> get_time_SLIC_soa_floodfill_separated(const cv::Mat& img, const int &K,
-                                                          ConnectivityWorkspace&) {
-    std::vector<double> times;
-
-    auto t0 = std::chrono::steady_clock::now();
-    LabImage lab = bgr2lab_soa(img);
-    auto t1 = std::chrono::steady_clock::now();
-    times.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
-
-    t0 = std::chrono::steady_clock::now();
-    std::vector<int> labels = find_clusters_parallel_soa(lab, K);
-    t1 = std::chrono::steady_clock::now();
-    times.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
-
-    t0 = std::chrono::steady_clock::now();
-    std::vector<int> new_labels = reassign_labels(lab.width, lab.height, labels, K);
-    t1 = std::chrono::steady_clock::now();
-    times.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
-
-    return times;
-}
-
-double get_time_SLIC_soa_floodfill(const cv::Mat& img, const int &K, ConnectivityWorkspace&) {
-    LabImage lab = bgr2lab_soa(img);
-    auto t0 = std::chrono::steady_clock::now();
-    std::vector<int> labels = find_clusters_parallel_soa(lab, K);
-    std::vector<int> new_labels = reassign_labels(lab.width, lab.height, labels, K);
-    auto t1 = std::chrono::steady_clock::now();
-    return std::chrono::duration<double, std::milli>(t1 - t0).count();
-}
-
-std::vector<double> get_time_SLIC_soa_pconn_separated(const cv::Mat& img, const int &K,
-                                                      ConnectivityWorkspace& ws) {
-    std::vector<double> times;
-
-    auto t0 = std::chrono::steady_clock::now();
-    LabImage lab = bgr2lab_soa(img);
-    auto t1 = std::chrono::steady_clock::now();
-    times.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
-
-    t0 = std::chrono::steady_clock::now();
-    std::vector<int> labels = find_clusters_parallel_soa(lab, K);
-    t1 = std::chrono::steady_clock::now();
-    times.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
-
-    t0 = std::chrono::steady_clock::now();
-    std::vector<int> new_labels = reassign_labels_parallel(lab.width, lab.height, labels, K, ws);
-    t1 = std::chrono::steady_clock::now();
-    times.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
-
-    return times;
-}
-
-double get_time_SLIC_soa_pconn(const cv::Mat& img, const int &K, ConnectivityWorkspace& ws) {
-    LabImage lab = bgr2lab_soa(img);
-    auto t0 = std::chrono::steady_clock::now();
-    std::vector<int> labels = find_clusters_parallel_soa(lab, K);
-    std::vector<int> new_labels = reassign_labels_parallel(lab.width, lab.height, labels, K, ws);
-    auto t1 = std::chrono::steady_clock::now();
-    return std::chrono::duration<double, std::milli>(t1 - t0).count();
-}
-
-// ---- tempo di una passata di connettività su tutte le immagini ----
-double connectivity_pass(bool parallel, const std::vector<std::vector<int>>& all_labels,
+static double connectivity_pass(bool parallel, const std::vector<std::vector<int>>& all_labels,
                          const std::vector<cv::Mat>& images, int K, ConnectivityWorkspace& ws) {
     double total = 0.0;
     for (size_t n = 0; n < images.size(); n++) {
         int W = images[n].cols, H = images[n].rows;
         auto t0 = std::chrono::steady_clock::now();
         std::vector<int> out = parallel
-                ? reassign_labels_parallel(W, H, all_labels[n], K, ws)
-                : reassign_labels(W, H, all_labels[n], K);
+                ? enforce_connectivity_unionfind(W, H, all_labels[n], K, ws)
+                : enforce_connectivity_floodfill(W, H, all_labels[n], K);
         auto t1 = std::chrono::steady_clock::now();
         total += std::chrono::duration<double, std::milli>(t1 - t0).count();
     }
@@ -710,11 +515,11 @@ double connectivity_pass(bool parallel, const std::vector<std::vector<int>>& all
 
 void run_connectivity(const std::vector<cv::Mat>& images, int K, int RUNS,
                       const std::vector<int>& thread_counts, const std::string& csv_path) {
-    ConnectivityWorkspace ws;                    // reused by every call to the union-find
+    ConnectivityWorkspace ws;
 
     std::vector<std::vector<int>> all_labels;
     for (const cv::Mat& img : images)
-        all_labels.push_back(find_clusters_parallel_soa(bgr2lab_soa(img), K));
+        all_labels.push_back(find_clusters_soa(bgr2lab_soa(img), K));
 
     std::cout << "===== CONNECTIVITY: CORRECTNESS on " << images.size() << " images =====\n";
     bool ok = true;
@@ -723,8 +528,8 @@ void run_connectivity(const std::vector<cv::Mat>& images, int K, int RUNS,
         long long diff = 0;
         for (size_t n = 0; n < images.size(); n++) {
             int W = images[n].cols, H = images[n].rows;
-            diff += count_different(reassign_labels(W, H, all_labels[n], K),
-                                    reassign_labels_parallel(W, H, all_labels[n], K, ws));
+            diff += count_different(enforce_connectivity_floodfill(W, H, all_labels[n], K),
+                                    enforce_connectivity_unionfind(W, H, all_labels[n], K, ws));
         }
         std::cout << p << " threads: " << diff << " different pixels"
                   << (diff == 0 ? "   OK\n" : "   <-- ERROR\n");
@@ -746,7 +551,7 @@ void run_connectivity(const std::vector<cv::Mat>& images, int K, int RUNS,
               << "sequential flood fill: " << mean_std(seq) << "\n";
     for (int p : thread_counts) {
         omp_set_num_threads(p);
-        connectivity_pass(true, all_labels, images, K, ws);
+        connectivity_pass(true, all_labels, images, K, ws);          // riscaldamento
         std::vector<double> s_par;
         for (int r = 0; r < RUNS; r++) s_par.push_back(connectivity_pass(true, all_labels, images, K, ws));
         Stats par = compute_stats(s_par);
@@ -757,7 +562,7 @@ void run_connectivity(const std::vector<cv::Mat>& images, int K, int RUNS,
     }
 
     std::vector<Stats> core_seq = phase_stats(
-            dataset_samples(get_time_SLIC_sequential_separated, get_time_SLIC_sequential,
+            dataset_samples(get_time_sequential_separated, get_time_sequential,
                             images, K, RUNS));
     std::cout << "\n===== CORE TOTAL (ms per pass) =====\n"
               << "sequential: " << mean_std(core_seq[3]) << "\n";
@@ -765,10 +570,10 @@ void run_connectivity(const std::vector<cv::Mat>& images, int K, int RUNS,
         omp_set_num_threads(p);
 
         std::vector<Stats> soa = phase_stats(
-                dataset_samples(get_time_SLIC_soa_floodfill_separated, get_time_SLIC_soa_floodfill,
+                dataset_samples(get_time_soa_floodfill_separated, get_time_soa_floodfill,
                                 images, K, RUNS));
         std::vector<Stats> pc = phase_stats(
-                dataset_samples(get_time_SLIC_soa_pconn_separated, get_time_SLIC_soa_pconn,
+                dataset_samples(get_time_soa_unionfind_separated, get_time_soa_unionfind,
                                 images, K, RUNS));
 
         std::cout << std::fixed << std::setprecision(2)
@@ -794,13 +599,13 @@ void run_connectivity(const std::vector<cv::Mat>& images, int K, int RUNS,
     std::cout << "\nConnectivity results saved in " << csv_path << "\n";
 }
 
-std::vector<std::vector<double>> strategy_samples(
+static std::vector<std::vector<double>> strategy_samples(
         std::vector<int> (*fc)(const cv::Mat&, const int&, const int&),
         const std::vector<cv::Mat>& labs, int K, int RUNS) {
 
     for (const cv::Mat& lab : labs) {
         std::vector<int> labels = fc(lab, K, 10);
-        reassign_labels(lab.cols, lab.rows, labels, K);
+        enforce_connectivity_floodfill(lab.cols, lab.rows, labels, K);
     }
 
     std::vector<std::vector<double>> samples(3);
@@ -810,10 +615,10 @@ std::vector<std::vector<double>> strategy_samples(
             auto t0 = std::chrono::steady_clock::now();
             std::vector<int> labels = fc(lab, K, 10);
             auto t1 = std::chrono::steady_clock::now();
-            std::vector<int> final_labels = reassign_labels(lab.cols, lab.rows, labels, K);
+            std::vector<int> final_labels = enforce_connectivity_floodfill(lab.cols, lab.rows, labels, K);
             auto t2 = std::chrono::steady_clock::now();
 
-            t_fc   += std::chrono::duration<double, std::milli>(t1 - t0).count();
+            t_fc += std::chrono::duration<double, std::milli>(t1 - t0).count();
             t_conn += std::chrono::duration<double, std::milli>(t2 - t1).count();
             t_core += std::chrono::duration<double, std::milli>(t2 - t0).count();
         }
@@ -831,11 +636,11 @@ void run_strategies(const std::vector<cv::Mat>& images, const std::vector<int>& 
         std::vector<int> (*fc)(const cv::Mat&, const int&, const int&);
     };
     const std::vector<Variant> variants = {
-        { "inner_loop", find_clusters_parallel_1 },
-        { "per_pixel",  find_clusters_parallel_2 },
-        { "per_tile",   find_clusters_parallel   },
+        {"inner_loop", find_clusters_aos_inner_loop},
+        {"per_pixel",find_clusters_aos_per_pixel},
+        {"per_tile",find_clusters_aos},
     };
-    const std::vector<std::string> phases = { "find_clusters", "reassign_labels", "core total" };
+    const std::vector<std::string> phases = {"find_clusters", "reassign_labels", "core total" };
 
     std::vector<cv::Mat> labs;
     for (const cv::Mat& img : images) labs.push_back(bgr2lab(img));
@@ -852,7 +657,7 @@ void run_strategies(const std::vector<cv::Mat>& images, const std::vector<int>& 
             for (const cv::Mat& lab : labs) {
                 int W = lab.cols, H = lab.rows;
                 std::vector<int> l_seq = SLIC_sequential(lab, K);
-                std::vector<int> l_var = reassign_labels(W, H, v.fc(lab, K, 10), K);
+                std::vector<int> l_var = enforce_connectivity_floodfill(W, H, v.fc(lab, K, 10), K);
                 worst = std::max(worst, 100.0 * count_boundary_differences(l_seq, l_var, W, H) / (W * H));
             }
             std::cout << std::left << std::setw(12) << v.name << " worst image: "
@@ -893,76 +698,4 @@ void run_strategies(const std::vector<cv::Mat>& images, const std::vector<int>& 
         }
     }
     std::cout << "\nStrategy results saved in " << csv_path << "\n";
-}
-
-int main() {
-    const std::string base = PROJECT_DIR;
-    const int K = 500;
-
-    fs::create_directories(base + "/output");
-
-    std::vector<cv::Mat> images = load_images(base, { "train", "val" });
-    if (images.empty()) {
-        std::cerr << "No images found in " << base << "/archive/images/\n";
-        return 1;
-    }
-    long long total_pixels = 0;
-    for (const cv::Mat& img : images) total_pixels += static_cast<long long>(img.cols) * img.rows;
-    std::cout << "Dataset: " << images.size() << " images, "
-              << total_pixels / 1.0e6 << " Mpixel,  K = " << K << "\n\n";
-
-    omp_set_num_threads(4);
-    omp_set_schedule(omp_sched_dynamic, 8);
-    if (!check_dataset(images, K)) {
-        std::cerr << "Parallel versions are not correct: timings skipped.\n";
-        return 1;
-    }
-
-    if (RUN_SCALING) {
-        const int RUNS = 5;
-        run_scaling(images, K, RUNS, { 1, 2, 3, 4, 5, 6, 7, 8, 16 },
-                    base + "/output/dataset_K" + std::to_string(K) + ".csv");
-    }
-
-    if (RUN_SCHEDULING) {
-        const int RUNS = 5;
-        std::vector<cv::Mat> subset = load_images(base, { "val" });
-        run_scheduling(subset, K, RUNS, { 4, 8 },
-                       base + "/output/scheduling_K" + std::to_string(K) + ".csv");
-    }
-
-    if (RUN_SYNC) {
-        const int RUNS = 5;
-        std::vector<cv::Mat> subset = load_images(base, { "val" });
-        run_sync(subset, K, RUNS, {1, 2, 4, 8 },
-                 base + "/output/sync_K" + std::to_string(K) + ".csv");
-    }
-
-    if (RUN_VECTORIZATION) {
-        const int RUNS = 5;
-        std::vector<cv::Mat> subset = load_images(base, { "val" });
-        run_vectorization(subset, K, RUNS, { 1, 2, 4, 8, 16 },
-                          base + "/output/vectorization_" + std::string(SIMD_MODE_NAME) +
-                          "_K" + std::to_string(K) + ".csv");
-    }
-
-    if (RUN_DIV2K) {
-        const int RUNS = 5;
-        run_div2k(base, RUNS);
-    }
-
-    if (RUN_CONNECT) {
-        const int RUNS = 5;
-        run_connectivity(images, K, RUNS, { 1, 2, 4, 8, 16 },
-                         base + "/output/connectivity_K" + std::to_string(K) + ".csv");
-    }
-
-    if (RUN_STRATEGIES) {
-        const int RUNS = 5;
-        std::vector<cv::Mat> subset = load_images(base, { "val" });     // 100 images
-        run_strategies(subset, { 500, 2000 }, RUNS, { 1, 2, 4, 8, 16 },
-                       base + "/output/strategies.csv");
-    }
-
-    return 0;
 }

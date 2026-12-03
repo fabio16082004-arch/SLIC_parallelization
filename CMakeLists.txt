@@ -7,9 +7,6 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 find_package(OpenCV REQUIRED)
 find_package(OpenMP REQUIRED)
 
-# =====================================================================
-#  Library: the SLIC algorithm (sequential, AoS, SoA, experimental variants)
-# =====================================================================
 add_library(slic_lib
         src/color.cpp
         src/draw.cpp
@@ -24,9 +21,6 @@ target_include_directories(slic_lib PUBLIC ${CMAKE_SOURCE_DIR}/include)
 target_link_libraries(slic_lib PUBLIC ${OpenCV_LIBS} OpenMP::OpenMP_CXX)
 target_compile_definitions(slic_lib PUBLIC PROJECT_DIR="${CMAKE_SOURCE_DIR}")
 
-# =====================================================================
-#  Vectorization: native (with SIMD) or none (scalar)
-# =====================================================================
 set(SIMD_MODE "native" CACHE STRING "Vectorization: native or none")
 
 if (SIMD_MODE STREQUAL "native")
@@ -41,9 +35,6 @@ endif()
 target_compile_definitions(slic_lib PUBLIC SIMD_MODE_NAME="${SIMD_MODE}")
 message(STATUS "SIMD_MODE = ${SIMD_MODE}")
 
-# =====================================================================
-#  Sanitizers (for correctness checks, not for measurements)
-# =====================================================================
 option(USE_ASAN "AddressSanitizer + UndefinedBehaviorSanitizer" OFF)
 option(USE_TSAN "ThreadSanitizer" OFF)
 
@@ -61,9 +52,6 @@ if (USE_TSAN)
     target_link_options(slic_lib PUBLIC -fsanitize=thread)
 endif()
 
-# =====================================================================
-#  Benchmark: timing, correctness checks, datasets and experiments
-# =====================================================================
 add_library(bench_lib
         bench/benchmark.cpp
         bench/correctness.cpp
@@ -73,10 +61,7 @@ add_library(bench_lib
 target_include_directories(bench_lib PUBLIC ${CMAKE_SOURCE_DIR}/bench)
 target_link_libraries(bench_lib PUBLIC slic_lib)
 
-# =====================================================================
-#  Executables
-# =====================================================================
-add_executable(slic_bench bench/main.cpp)              # ./slic_bench <experiment> ...
+add_executable(slic_bench bench/main.cpp)
 target_link_libraries(slic_bench PRIVATE bench_lib)
 
 add_executable(slic_pagefault bench/main_pagefault.cpp)
